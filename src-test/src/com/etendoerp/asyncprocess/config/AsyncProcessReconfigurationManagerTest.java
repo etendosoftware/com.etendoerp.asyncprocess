@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.ArgumentMatchers.eq;
@@ -393,5 +394,101 @@ public class AsyncProcessReconfigurationManagerTest {
     // Since criteria still called (Kafka healthy) but no jobs added
     verify(mockOBDalInstance, times(1)).createCriteria(Job.class);
     assertTrue(manager.getActiveJobIds().isEmpty());
+  }
+
+  // ---- DAL session handling (the manager runs outside of any request filter) ----
+
+  /**
+   * Creates a manager whose periodic check never fires during the test, so the number of closed
+   * sessions only depends on the calls made by the test itself.
+   */
+  private AsyncProcessReconfigurationManager newManagerWithoutPeriodicChecks() {
+    return new AsyncProcessReconfigurationManager(mockHealthChecker, mockRecoveryManager, 60_000L);
+  }
+
+  @Test
+  void testStartMonitoringClosesDalSessionAfterInitialLoad() {
+    AsyncProcessReconfigurationManager mgr = newManagerWithoutPeriodicChecks();
+    OBContext previousContext = OBContext.getOBContext();
+    try {
+      mgr.startMonitoring();
+
+      verify(mockOBDalInstance, times(1)).createCriteria(Job.class);
+      verify(mockOBDalInstance, times(1)).rollbackAndClose();
+      mockedOBContext.verify(() -> OBContext.setOBContext(previousContext), times(1));
+      assertEquals(List.of(TEST_JOB_ID), mgr.getActiveJobIds());
+    } finally {
+      mgr.stopMonitoring();
+    }
+  }
+
+  @Test
+  void testStartMonitoringClosesDalSessionWhenInitialLoadFails() {
+    Mockito.doThrow(new IllegalStateException("db down")).when(mockOBDalInstance).createCriteria(Job.class);
+    AsyncProcessReconfigurationManager mgr = newManagerWithoutPeriodicChecks();
+    try {
+      mgr.startMonitoring();
+
+      verify(mockOBDalInstance, times(1)).rollbackAndClose();
+      assertTrue(mgr.getActiveJobIds().isEmpty());
+    } finally {
+      mgr.stopMonitoring();
+    }
+  }
+
+  @Test
+  void testEachConfigurationCheckClosesItsDalSession() {
+    AsyncProcessReconfigurationManager mgr = newManagerWithoutPeriodicChecks();
+    OBContext previousContext = OBContext.getOBContext();
+    try {
+      mgr.forceConfigurationReload();
+      mgr.forceConfigurationReload();
+      mgr.forceConfigurationReload();
+
+      // One closed session per cycle: no session may be left open between two checks.
+      verify(mockOBDalInstance, times(3)).createCriteria(Job.class);
+      verify(mockOBDalInstance, times(3)).rollbackAndClose();
+      mockedOBContext.verify(() -> OBContext.setOBContext(previousContext), times(3));
+    } finally {
+      mgr.stopMonitoring();
+    }
+  }
+
+  @Test
+  void testConfigurationCheckClosesDalSessionWhenLoadFails() {
+    Mockito.doThrow(new IllegalStateException("db down")).when(mockOBDalInstance).createCriteria(Job.class);
+    AsyncProcessReconfigurationManager mgr = newManagerWithoutPeriodicChecks();
+    try {
+      mgr.forceConfigurationReload();
+
+      verify(mockOBDalInstance, times(1)).rollbackAndClose();
+    } finally {
+      mgr.stopMonitoring();
+    }
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void testChangeDetectionStillWorksAfterTheSessionIsClosed() {
+    AsyncProcessReconfigurationManager mgr = newManagerWithoutPeriodicChecks();
+    try {
+      mgr.addConfigurationChangeListener(mockListener);
+      mgr.startMonitoring();
+
+      // The job is modified in the database: the next load returns a new instance with a newer
+      // 'updated', as it happens now that the stale first-level cache is gone.
+      Job modifiedJob = mock(Job.class);
+      when(modifiedJob.getId()).thenReturn(TEST_JOB_ID);
+      when(modifiedJob.getName()).thenReturn("Test Job");
+      when(modifiedJob.getUpdated()).thenReturn(new Date(System.currentTimeMillis() + 60_000L));
+      OBCriteria criteria = mockOBDalInstance.createCriteria(Job.class);
+      Mockito.doReturn(List.of(modifiedJob)).when(criteria).list();
+
+      mgr.forceConfigurationReload();
+
+      verify(mockListener, timeout(2000).times(1)).onJobModified(mockJob, modifiedJob);
+    } finally {
+      mgr.stopMonitoring();
+    }
   }
 }

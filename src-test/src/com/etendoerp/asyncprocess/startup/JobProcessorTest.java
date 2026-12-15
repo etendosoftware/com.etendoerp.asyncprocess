@@ -13,6 +13,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -39,6 +41,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.MockitoAnnotations;
@@ -560,6 +563,76 @@ class JobProcessorTest {
       assertNotNull(result);
       assertTrue(result.isEmpty());
       verify(mockCriteria, times(1)).add(any());
+    }
+  }
+
+  @Test
+  void testProcessAllJobs_closesDalSessionAndRestoresContextWhenNoJobs() {
+    try (MockedStatic<OBContext> mockedOBContext = org.mockito.Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> mockedOBDal = org.mockito.Mockito.mockStatic(OBDal.class)) {
+      OBContext previousContext = mock(OBContext.class);
+      mockedOBContext.when(OBContext::getOBContext).thenReturn(previousContext);
+      OBDal mockDal = mock(OBDal.class);
+      mockedOBDal.when(OBDal::getInstance).thenReturn(mockDal);
+      JobProcessor jp = spy(jobProcessor);
+      doReturn(Collections.emptyMap()).when(jp).preloadActionSuppliers();
+      doReturn(new ArrayList<>()).when(jp).loadAsyncJobs();
+
+      jp.processAllJobs();
+
+      verify(mockDal, times(1)).rollbackAndClose();
+      mockedOBContext.verify(() -> OBContext.setOBContext(previousContext), times(1));
+    }
+  }
+
+  @Test
+  void testProcessAllJobs_closesDalSessionWhenPreloadFails() {
+    try (MockedStatic<OBContext> mockedOBContext = org.mockito.Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> mockedOBDal = org.mockito.Mockito.mockStatic(OBDal.class)) {
+      OBContext previousContext = mock(OBContext.class);
+      mockedOBContext.when(OBContext::getOBContext).thenReturn(previousContext);
+      OBDal mockDal = mock(OBDal.class);
+      mockedOBDal.when(OBDal::getInstance).thenReturn(mockDal);
+      JobProcessor jp = spy(jobProcessor);
+      doThrow(new org.openbravo.base.exception.OBException("boom")).when(jp).preloadActionSuppliers();
+
+      assertThrows(org.openbravo.base.exception.OBException.class, jp::processAllJobs);
+
+      verify(mockDal, times(1)).rollbackAndClose();
+      mockedOBContext.verify(() -> OBContext.setOBContext(previousContext), times(1));
+    }
+  }
+
+  /**
+   * Regression test for the lazy navigation of the jobs: the DAL session can only be closed once
+   * the job lines have been read, i.e. by {@code processAllJobs()} and not by
+   * {@code loadAsyncJobs()}. Closing it earlier would make {@code getJOBSJobLineList()} fail with a
+   * {@code LazyInitializationException} on a real entity.
+   */
+  @Test
+  void testProcessAllJobs_closesDalSessionOnlyAfterJobsAreProcessed() {
+    try (MockedStatic<OBContext> mockedOBContext = org.mockito.Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> mockedOBDal = org.mockito.Mockito.mockStatic(OBDal.class)) {
+      OBDal mockDal = mock(OBDal.class);
+      mockedOBDal.when(OBDal::getInstance).thenReturn(mockDal);
+      JobProcessor jp = spy(jobProcessor);
+      com.smf.jobs.model.Job mockJob = mock(com.smf.jobs.model.Job.class);
+      when(mockJob.getId()).thenReturn(TEST_JOB_ID);
+      when(mockJob.getJOBSJobLineList()).thenReturn(new ArrayList<>());
+      doReturn(Collections.emptyMap()).when(jp).preloadActionSuppliers();
+      doReturn(List.of(mockJob)).when(jp).loadAsyncJobs();
+      when(kafkaClientManager.createAdminClient()).thenReturn(mock(AdminClient.class));
+
+      try {
+        jp.processAllJobs();
+      } finally {
+        jp.shutdownSchedulers();
+      }
+
+      InOrder order = inOrder(jp, mockJob, mockDal);
+      order.verify(jp).loadAsyncJobs();
+      order.verify(mockJob).getJOBSJobLineList();
+      order.verify(mockDal).rollbackAndClose();
     }
   }
 }
