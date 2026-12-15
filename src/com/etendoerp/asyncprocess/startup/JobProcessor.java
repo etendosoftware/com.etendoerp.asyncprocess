@@ -8,6 +8,7 @@ import com.etendoerp.asyncprocess.monitoring.AsyncProcessMonitor;
 import com.etendoerp.asyncprocess.recovery.ConsumerRecoveryManager;
 import com.etendoerp.asyncprocess.retry.RetryPolicy;
 import com.etendoerp.asyncprocess.retry.SimpleRetryPolicy;
+import com.etendoerp.asyncprocess.util.DalSessionUtil;
 import com.smf.jobs.Action;
 import com.smf.jobs.model.Job;
 import com.smf.jobs.model.JobLine;
@@ -78,8 +79,21 @@ public class JobProcessor {
 
   /**
    * Main entry point to load and process all asynchronous jobs from the database.
+   * <p>
+   * This runs once at startup in a pooled thread (ForkJoinPool common pool) that never goes
+   * through a request filter. The DAL session opened to read the jobs is closed at the end.
    */
   public void processAllJobs() {
+    final OBContext previousContext = OBContext.getOBContext();
+    try {
+      doProcessAllJobs();
+    } finally {
+      // All information needed by consumers is read before this point.
+      DalSessionUtil.closeReadOnlySession(previousContext, "loading the async jobs");
+    }
+  }
+
+  private void doProcessAllJobs() {
     final Map<String, Supplier<Action>> actionSuppliers = preloadActionSuppliers();
     final List<Job> jobs = loadAsyncJobs();
 

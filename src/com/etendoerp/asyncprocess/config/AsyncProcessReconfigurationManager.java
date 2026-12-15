@@ -21,6 +21,7 @@ import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.asyncprocess.health.KafkaHealthChecker;
 import com.etendoerp.asyncprocess.recovery.ConsumerRecoveryManager;
+import com.etendoerp.asyncprocess.util.DalSessionUtil;
 import com.smf.jobs.model.Job;
 
 /**
@@ -163,6 +164,7 @@ public class AsyncProcessReconfigurationManager {
    * used to detect future changes.</p>
    */
   private void loadCurrentConfiguration() {
+    final OBContext previousContext = OBContext.getOBContext();
     try {
       OBContext.setOBContext("100", "0", "0", "0");
 
@@ -189,6 +191,10 @@ public class AsyncProcessReconfigurationManager {
 
     } catch (Exception e) {
       log.error("Error loading current configuration", e);
+    } finally {
+      // Runs once at startup, outside of any request filter. The retained Job entities are only
+      // read through id, name and updated, so closing the session here is safe.
+      DalSessionUtil.closeReadOnlySession(previousContext, "loading the current configuration");
     }
   }
 
@@ -231,6 +237,7 @@ public class AsyncProcessReconfigurationManager {
    * @return map of job id to Job configuration; empty map on error
    */
   private Map<String, Job> loadJobConfigurations() {
+    final OBContext previousContext = OBContext.getOBContext();
     try {
       OBContext.setOBContext("100", "0", "0", "0");
 
@@ -251,6 +258,12 @@ public class AsyncProcessReconfigurationManager {
     } catch (Exception e) {
       log.error("Error loading job configurations", e);
       return new HashMap<>();
+    } finally {
+      // Runs periodically in the configScheduler thread, which never goes through a request
+      // filter: without closing, the session stays open forever ('idle in transaction'), blocks
+      // autovacuum and its first-level cache hides later changes of the jobs (stale 'updated').
+      // Only id, name and updated are read afterwards, so closing here is safe.
+      DalSessionUtil.closeReadOnlySession(previousContext, "loading job configurations");
     }
   }
 
